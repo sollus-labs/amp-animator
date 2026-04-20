@@ -1,8 +1,4 @@
-use std::{
-    path::PathBuf,
-    process::Command,
-    time::Duration,
-};
+use std::{path::PathBuf, process::Command, time::Duration};
 
 use amp_animator::{
     orb::{Orb, OrbConfig},
@@ -94,7 +90,9 @@ fn run_fastfetch() -> std::io::Result<String> {
 
 fn cache_path() -> Result<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
-        return Ok(PathBuf::from(xdg).join("amp-animator").join("fastfetch.txt"));
+        return Ok(PathBuf::from(xdg)
+            .join("amp-animator")
+            .join("fastfetch.txt"));
     }
     let home = std::env::var_os("HOME")
         .ok_or_else(|| anyhow::anyhow!("neither XDG_CACHE_HOME nor HOME is set"))?;

@@ -92,8 +92,8 @@ impl Orb {
                 (0..width)
                     .map(|x| {
                         let nx = f64::from(x) / f64::from(scale);
-                        let ny = f64::from(t)
-                            .mul_add(f64::from(speed), f64::from(y) / f64::from(scale));
+                        let ny =
+                            f64::from(t).mul_add(f64::from(speed), f64::from(y) / f64::from(scale));
                         let raw = self.noise.get([nx, ny]);
                         // OpenSimplex returns a value in roughly [-1, 1];
                         // remap to [0, 1] and clamp defensively.

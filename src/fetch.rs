@@ -20,8 +20,7 @@
 
 use std::{
     fmt::Write as _,
-    fs,
-    io,
+    fs, io,
     path::Path,
     time::{Duration, SystemTime},
 };

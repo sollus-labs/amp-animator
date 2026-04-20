@@ -7,3 +7,4 @@
 pub mod fetch;
 pub mod orb;
 pub mod palette;
+pub mod ui;

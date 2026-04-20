@@ -43,9 +43,10 @@ struct Cli {
     #[arg(long, default_value_t = 3600)]
     cache_ttl_secs: u64,
 
-    /// Maximum seconds to animate before auto-exiting. `0` disables the
-    /// timeout (runs until keypress, PewDiePie-style).
-    #[arg(long, default_value_t = 4.0)]
+    /// Maximum seconds to animate before auto-exiting. `0` (the default)
+    /// disables the timeout — the animation runs until the user presses
+    /// any key.
+    #[arg(long, default_value_t = 0.0)]
     duration_secs: f32,
 }
 

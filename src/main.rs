@@ -42,6 +42,11 @@ struct Cli {
     /// Seconds before the cached fastfetch output is regenerated.
     #[arg(long, default_value_t = 3600)]
     cache_ttl_secs: u64,
+
+    /// Maximum seconds to animate before auto-exiting. `0` disables the
+    /// timeout (runs until keypress, PewDiePie-style).
+    #[arg(long, default_value_t = 4.0)]
+    duration_secs: f32,
 }
 
 fn main() -> Result<()> {
@@ -64,12 +69,18 @@ fn main() -> Result<()> {
     .with_context(|| format!("loading fastfetch cache at {}", cache_path.display()))?;
 
     let frame_interval = Duration::from_millis(1000 / u64::from(cli.fps.max(1)));
+    let max_duration = if cli.duration_secs > 0.0 {
+        Some(Duration::from_secs_f32(cli.duration_secs))
+    } else {
+        None
+    };
     ui::run(
         &orb,
         &ui::Config {
             frame_interval,
             info_col: cli.info_col,
             fastfetch_text,
+            max_duration,
         },
     )
 }

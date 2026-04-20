@@ -32,14 +32,19 @@ pub struct Config {
     pub info_col: u16,
     /// Raw fastfetch output (with ANSI) to render beside the orb.
     pub fastfetch_text: String,
+    /// Maximum wall-clock runtime before auto-exiting. `None` means run
+    /// indefinitely (until keypress). A bounded value is appropriate for
+    /// shell-greeting use where blocking the prompt forever is undesirable.
+    pub max_duration: Option<Duration>,
 }
 
-/// Run the animation until the user presses any key or Ctrl+C.
+/// Run the animation until the deadline expires or the user presses a key.
 ///
 /// Enters the alternate screen buffer, hides the cursor, enables raw mode,
 /// paints `fastfetch_text` once at `info_col`, then loops rendering the
-/// orb at `(0, 0)` until input arrives. On any exit path — success, error,
-/// or panic via the [`TerminalGuard`] drop — the terminal is restored.
+/// orb at `(0, 0)` until either `max_duration` elapses or any key arrives.
+/// On any exit path — success, error, or panic via the [`TerminalGuard`]
+/// drop — the terminal is restored.
 pub fn run(orb: &Orb, cfg: &Config) -> anyhow::Result<()> {
     let mut stdout = io::stdout();
     terminal::enable_raw_mode()?;
@@ -55,12 +60,26 @@ pub fn run(orb: &Orb, cfg: &Config) -> anyhow::Result<()> {
 
     let start = Instant::now();
     loop {
+        let elapsed = start.elapsed();
+        if cfg.max_duration.is_some_and(|limit| elapsed >= limit) {
+            break;
+        }
+
         #[allow(clippy::cast_possible_truncation)]
-        let t = start.elapsed().as_secs_f64() as f32;
+        let t = elapsed.as_secs_f64() as f32;
         let frame = orb.render(t);
         paint_frame(&mut stdout, &frame)?;
 
-        if event::poll(cfg.frame_interval)? {
+        // Shorten the poll window if it would overshoot the deadline so the
+        // auto-exit is tight regardless of frame_interval.
+        let poll_for = cfg
+            .max_duration
+            .and_then(|limit| limit.checked_sub(elapsed))
+            .map_or(cfg.frame_interval, |remaining| {
+                remaining.min(cfg.frame_interval)
+            });
+
+        if event::poll(poll_for)? {
             if let Event::Key(_) = event::read()? {
                 break;
             }

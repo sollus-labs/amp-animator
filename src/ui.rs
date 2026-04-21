@@ -1,11 +1,20 @@
-//! Terminal driver: alt-screen paint loop with keypress exit, stamping the
-//! final frame into primary-screen scrollback on the way out.
+//! Terminal driver: alt-screen paint loop with responsive layout.
 //!
-//! The animation body runs in the alternate screen buffer with raw mode
-//! enabled, so it owns the viewport and reacts to any key instantly. On
-//! exit the buffer is released back to the primary screen — which would
-//! normally erase everything — and the frame captured at exit is
-//! re-emitted inline so the last visual remains in the terminal history.
+//! Chooses between two layouts based on terminal width:
+//!
+//! * **Side-by-side** — orb on the left, fastfetch shifted to `info_col`
+//!   on the right. Requires `cols ≥ info_col + 30`.
+//! * **Stacked** — orb on top, a one-row gap, fastfetch below. Kicks in
+//!   when the terminal is too narrow for side-by-side but still fits the
+//!   orb (`cols ≥ orb_width + 2`).
+//!
+//! Narrower than that the renderer bails out silently so the caller (shell
+//! init, typically) never sees a corrupted canvas.
+//!
+//! During the animation the canvas lives in the alternate screen buffer
+//! with auto-wrap disabled; on exit the last rendered frame plus the
+//! fastfetch block are stamped into primary-screen scrollback so the user
+//! still has the info after returning to the shell.
 
 use std::{
     io::{self, Stdout, Write as _},
@@ -17,7 +26,10 @@ use crossterm::{
     event::{self, Event},
     queue,
     style::{Color, Print, ResetColor, SetForegroundColor},
-    terminal::{self, DisableLineWrap, EnableLineWrap, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{
+        self, Clear, ClearType, DisableLineWrap, EnableLineWrap, EnterAlternateScreen,
+        LeaveAlternateScreen,
+    },
     ExecutableCommand as _,
 };
 
@@ -31,50 +43,74 @@ use crate::{
 pub struct Config {
     /// Interval between animation frames and keypress-poll timeout.
     pub frame_interval: Duration,
-    /// 1-indexed terminal column where the fastfetch block starts.
+    /// 1-indexed terminal column where the fastfetch block starts in
+    /// side-by-side layout.
     pub info_col: u16,
-    /// Raw fastfetch output (with ANSI) to render beside the orb.
+    /// Raw fastfetch output (with ANSI) to render.
     pub fastfetch_text: String,
-    /// Maximum wall-clock runtime before auto-exiting. `None` means run
-    /// until the user presses a key (PewDiePie-style infinite loop).
+    /// Maximum wall-clock runtime before auto-exiting. `None` runs until
+    /// the user presses a key.
     pub max_duration: Option<Duration>,
 }
 
-/// Run the animation in the alternate screen until either the deadline
-/// expires or any key is pressed, then stamp the last rendered frame into
-/// the primary-screen scrollback before returning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// `orb | fastfetch` — fastfetch lives on each orb row at `info_col`.
+    SideBySide,
+    /// `orb ⏎ fastfetch` — fastfetch painted once below the orb canvas.
+    Stacked,
+}
+
+/// Run the animation until the user presses a key (or the deadline
+/// elapses), then stamp the final frame plus fastfetch into scrollback.
 pub fn run(orb: &Orb, cfg: &Config) -> anyhow::Result<()> {
     let mut stdout = io::stdout();
-    let height = orb.config().height;
+    let orb_height = orb.config().height;
+    let orb_width = orb.config().width;
 
-    // Refuse to render when the terminal cannot comfortably hold the
-    // orb + fastfetch side-by-side layout. Wrapping in a narrow pane
-    // pushes cursor movement off by whole rows and the frames stack.
-    if let Ok((cols, _)) = terminal::size() {
-        let needed = cfg.info_col.saturating_add(30);
-        if cols < needed {
-            return Ok(());
-        }
+    let (cols, _rows) = terminal::size().unwrap_or((80, 24));
+    if cols < orb_width.saturating_add(2) {
+        return Ok(());
     }
+    let layout = if cols >= cfg.info_col.saturating_add(30) {
+        Layout::SideBySide
+    } else {
+        Layout::Stacked
+    };
 
-    let shifted = fetch::shift_fastfetch(&cfg.fastfetch_text, cfg.info_col);
-    let info_lines: Vec<&str> = shifted.split('\n').collect();
+    // Pre-compute the info lines the chosen layout needs.
+    let info_lines: Vec<String> = match layout {
+        Layout::SideBySide => fetch::shift_fastfetch(&cfg.fastfetch_text, cfg.info_col)
+            .split('\n')
+            .map(String::from)
+            .collect(),
+        Layout::Stacked => cfg.fastfetch_text.split('\n').map(String::from).collect(),
+    };
+    let info_rows = u16::try_from(info_lines.len()).unwrap_or(u16::MAX);
+    let total_height = match layout {
+        Layout::SideBySide => orb_height,
+        // orb + blank spacer row + fastfetch rows
+        Layout::Stacked => orb_height.saturating_add(1).saturating_add(info_rows),
+    };
 
     terminal::enable_raw_mode()?;
     stdout
         .execute(EnterAlternateScreen)?
-        // Disable auto-wrap so any overflow past the terminal edge is
-        // truncated rather than wrapping to the next line — otherwise our
-        // relative cursor movement would drift one row per frame.
         .execute(DisableLineWrap)?
         .execute(cursor::Hide)?;
     let _guard = TerminalGuard;
 
-    // Alt-screen canvas starts at (0, 0); subsequent paints use relative
-    // cursor movement so the same routine also works for the final
-    // primary-screen stamp below.
     queue!(stdout, cursor::MoveTo(0, 0))?;
     stdout.flush()?;
+
+    // Stacked mode: paint fastfetch once at startup, below the orb canvas.
+    // Side-by-side: nothing to do up front — it is redrawn per row in
+    // paint_orb below.
+    if layout == Layout::Stacked {
+        paint_info_block(&mut stdout, &info_lines, orb_height.saturating_add(1))?;
+        queue!(stdout, cursor::MoveTo(0, 0))?;
+        stdout.flush()?;
+    }
 
     let start = Instant::now();
     let mut last_t: f32 = 0.0;
@@ -89,7 +125,8 @@ pub fn run(orb: &Orb, cfg: &Config) -> anyhow::Result<()> {
         let t = elapsed.as_secs_f64() as f32;
         last_t = t;
         let frame = orb.render(t);
-        paint_frame(&mut stdout, &frame, &info_lines, height)?;
+        let inline_info = (layout == Layout::SideBySide).then_some(info_lines.as_slice());
+        paint_orb(&mut stdout, &frame, inline_info, orb_height)?;
 
         let poll_for = cfg
             .max_duration
@@ -105,42 +142,61 @@ pub fn run(orb: &Orb, cfg: &Config) -> anyhow::Result<()> {
         }
     }
 
-    // Leave the alternate screen so the primary screen re-surfaces with
-    // whatever the user had before. We stay in raw mode briefly so Ctrl+C
-    // during the final stamp still behaves cleanly; cursor remains hidden.
     stdout
         .execute(LeaveAlternateScreen)?
         .execute(EnableLineWrap)?;
     terminal::disable_raw_mode()?;
 
-    // Stamp the last frame into primary-screen history: reserve `height`
-    // rows via newlines (scrolling if needed), rewind, paint once, then
-    // park the cursor one line below the canvas.
+    // Stamp the last frame — and fastfetch in stacked mode — into the
+    // primary screen's scrollback so the terminal retains a trace after
+    // the app returns.
     let final_frame = orb.render(last_t);
-    for _ in 0..height {
+    for _ in 0..total_height {
         writeln!(stdout)?;
     }
-    queue!(stdout, cursor::MoveUp(height))?;
-    paint_frame(&mut stdout, &final_frame, &info_lines, height)?;
-    queue!(
-        stdout,
-        cursor::MoveToColumn(0),
-        cursor::MoveDown(height),
-        cursor::Show
-    )?;
+    queue!(stdout, cursor::MoveUp(total_height))?;
+    let inline_info = (layout == Layout::SideBySide).then_some(info_lines.as_slice());
+    paint_orb(&mut stdout, &final_frame, inline_info, orb_height)?;
+
+    if layout == Layout::Stacked {
+        paint_info_block(&mut stdout, &info_lines, orb_height.saturating_add(1))?;
+        // Cursor ends on the last info line; advance one more to land
+        // below the entire stamp.
+        queue!(stdout, cursor::MoveToColumn(0), cursor::MoveDown(1))?;
+    } else {
+        queue!(
+            stdout,
+            cursor::MoveToColumn(0),
+            cursor::MoveDown(orb_height)
+        )?;
+    }
+    queue!(stdout, cursor::Show)?;
     stdout.flush()?;
 
     Ok(())
 }
 
-/// Draw a single frame in place using only relative cursor movement.
-///
-/// The cursor must start at column 0 of the canvas's top row; it ends at
-/// column 0 of the same row so successive calls redraw cleanly.
-fn paint_frame(
+/// Draw `info_lines` starting `offset_down` rows below the cursor's current
+/// position. Cursor ends on the last painted line, at the end of that
+/// line's content. Caller is responsible for any subsequent repositioning.
+fn paint_info_block(out: &mut Stdout, info_lines: &[String], offset_down: u16) -> io::Result<()> {
+    queue!(out, cursor::MoveDown(offset_down))?;
+    for (idx, line) in info_lines.iter().enumerate() {
+        queue!(out, cursor::MoveToColumn(0), Print(line))?;
+        if idx + 1 < info_lines.len() {
+            queue!(out, cursor::MoveDown(1))?;
+        }
+    }
+    out.flush()
+}
+
+/// Draw a single orb frame in place using only relative cursor movement.
+/// When `inline_info` is `Some`, each row has its matching fastfetch line
+/// drawn to the right of the orb (side-by-side layout).
+fn paint_orb(
     out: &mut Stdout,
     frame: &[Vec<Cell>],
-    info_lines: &[&str],
+    inline_info: Option<&[String]>,
     height: u16,
 ) -> io::Result<()> {
     for (row_idx, row) in frame.iter().enumerate() {
@@ -160,12 +216,8 @@ fn paint_frame(
                 )?;
             }
         }
-        queue!(
-            out,
-            ResetColor,
-            crossterm::terminal::Clear(crossterm::terminal::ClearType::UntilNewLine)
-        )?;
-        if let Some(info) = info_lines.get(row_idx) {
+        queue!(out, ResetColor, Clear(ClearType::UntilNewLine))?;
+        if let Some(info) = inline_info.and_then(|lines| lines.get(row_idx)) {
             queue!(out, Print(info))?;
         }
         if u16::try_from(row_idx).unwrap_or(u16::MAX) + 1 < height {
@@ -178,8 +230,8 @@ fn paint_frame(
     out.flush()
 }
 
-/// Restore the terminal on any exit path. All operations are idempotent —
-/// if manual cleanup already ran, these become no-ops.
+/// Restore the terminal on any exit path. All operations are idempotent
+/// so the guard is safe even after manual cleanup has already run.
 struct TerminalGuard;
 
 impl Drop for TerminalGuard {

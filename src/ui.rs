@@ -46,11 +46,15 @@ pub struct Config {
     /// 1-indexed terminal column where the fastfetch block starts in
     /// side-by-side layout.
     pub info_col: u16,
-    /// Raw fastfetch output (with ANSI) to render.
+    /// Raw fastfetch output (with ANSI) to render. An empty string
+    /// triggers the info-less fullscreen layout.
     pub fastfetch_text: String,
     /// Maximum wall-clock runtime before auto-exiting. `None` runs until
     /// the user presses a key.
     pub max_duration: Option<Duration>,
+    /// Whether to stamp the final frame into primary-screen scrollback
+    /// after the animation exits. Off in screensaver-style usage.
+    pub stamp_on_exit: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +63,9 @@ enum Layout {
     SideBySide,
     /// `orb ⏎ fastfetch` — fastfetch painted once below the orb canvas.
     Stacked,
+    /// Orb only, no fastfetch. Used when `fastfetch_text` is empty
+    /// (screensaver-style runs).
+    Fullscreen,
 }
 
 /// Run the animation until the user presses a key (or the deadline
@@ -69,10 +76,17 @@ pub fn run(orb: &Orb, cfg: &Config) -> anyhow::Result<()> {
     let orb_width = orb.config().width;
 
     let (cols, _rows) = terminal::size().unwrap_or((80, 24));
-    if cols < orb_width.saturating_add(2) {
+    // Allow oversized orbs to clip at the terminal edge — DisableLineWrap
+    // keeps the canvas layout intact. Only bail if we have basically no
+    // horizontal room at all.
+    if cols < 8 {
         return Ok(());
     }
-    let layout = if cols >= cfg.info_col.saturating_add(30) {
+    let _ = orb_width; // reserved for future responsive tuning
+
+    let layout = if cfg.fastfetch_text.is_empty() {
+        Layout::Fullscreen
+    } else if cols >= cfg.info_col.saturating_add(30) {
         Layout::SideBySide
     } else {
         Layout::Stacked
@@ -85,10 +99,11 @@ pub fn run(orb: &Orb, cfg: &Config) -> anyhow::Result<()> {
             .map(String::from)
             .collect(),
         Layout::Stacked => cfg.fastfetch_text.split('\n').map(String::from).collect(),
+        Layout::Fullscreen => Vec::new(),
     };
     let info_rows = u16::try_from(info_lines.len()).unwrap_or(u16::MAX);
     let total_height = match layout {
-        Layout::SideBySide => orb_height,
+        Layout::SideBySide | Layout::Fullscreen => orb_height,
         // orb + blank spacer row + fastfetch rows
         Layout::Stacked => orb_height.saturating_add(1).saturating_add(info_rows),
     };
@@ -146,6 +161,11 @@ pub fn run(orb: &Orb, cfg: &Config) -> anyhow::Result<()> {
         .execute(LeaveAlternateScreen)?
         .execute(EnableLineWrap)?;
     terminal::disable_raw_mode()?;
+
+    if !cfg.stamp_on_exit {
+        stdout.execute(cursor::Show)?;
+        return Ok(());
+    }
 
     // Stamp the last frame — and fastfetch in stacked mode — into the
     // primary screen's scrollback so the terminal retains a trace after

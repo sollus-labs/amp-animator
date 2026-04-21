@@ -17,7 +17,7 @@ use crossterm::{
     event::{self, Event},
     queue,
     style::{Color, Print, ResetColor, SetForegroundColor},
-    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{self, DisableLineWrap, EnableLineWrap, EnterAlternateScreen, LeaveAlternateScreen},
     ExecutableCommand as _,
 };
 
@@ -47,12 +47,26 @@ pub fn run(orb: &Orb, cfg: &Config) -> anyhow::Result<()> {
     let mut stdout = io::stdout();
     let height = orb.config().height;
 
+    // Refuse to render when the terminal cannot comfortably hold the
+    // orb + fastfetch side-by-side layout. Wrapping in a narrow pane
+    // pushes cursor movement off by whole rows and the frames stack.
+    if let Ok((cols, _)) = terminal::size() {
+        let needed = cfg.info_col.saturating_add(30);
+        if cols < needed {
+            return Ok(());
+        }
+    }
+
     let shifted = fetch::shift_fastfetch(&cfg.fastfetch_text, cfg.info_col);
     let info_lines: Vec<&str> = shifted.split('\n').collect();
 
     terminal::enable_raw_mode()?;
     stdout
         .execute(EnterAlternateScreen)?
+        // Disable auto-wrap so any overflow past the terminal edge is
+        // truncated rather than wrapping to the next line — otherwise our
+        // relative cursor movement would drift one row per frame.
+        .execute(DisableLineWrap)?
         .execute(cursor::Hide)?;
     let _guard = TerminalGuard;
 
@@ -94,7 +108,9 @@ pub fn run(orb: &Orb, cfg: &Config) -> anyhow::Result<()> {
     // Leave the alternate screen so the primary screen re-surfaces with
     // whatever the user had before. We stay in raw mode briefly so Ctrl+C
     // during the final stamp still behaves cleanly; cursor remains hidden.
-    stdout.execute(LeaveAlternateScreen)?;
+    stdout
+        .execute(LeaveAlternateScreen)?
+        .execute(EnableLineWrap)?;
     terminal::disable_raw_mode()?;
 
     // Stamp the last frame into primary-screen history: reserve `height`
@@ -170,6 +186,7 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
         let _ = stdout.execute(LeaveAlternateScreen);
+        let _ = stdout.execute(EnableLineWrap);
         let _ = terminal::disable_raw_mode();
         let _ = stdout.execute(cursor::Show);
     }
